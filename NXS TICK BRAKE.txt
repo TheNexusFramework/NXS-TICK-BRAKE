@@ -1,0 +1,254 @@
+// This source code is subject to the terms of the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+indicator(
+     title = "NXS Program Flow Brake ($TICK + TOD RVOL)",
+     shorttitle = "NXS TICK Brake",
+     overlay = true)
+
+// ==========================================
+// 1. INPUTS
+// ==========================================
+string grpSym       = "1. Breadth Symbols & Timeframe"
+string symNyse      = input.symbol("USI:TICK", "NYSE TICK Symbol (ES / Broad Market)", group = grpSym)
+string symNasdaq    = input.symbol("USI:TICKQ", "NASDAQ TICK Symbol (NQ — USI:TICKQ or USI:TICK.NQ)", group = grpSym)
+string tickTf       = input.timeframe("1", "Breadth Evaluation Timeframe", group = grpSym, tooltip = "1-minute keeps persistence timing consistent on 30s, 1m, or 5m execution charts.")
+string driverMode   = input.string("Auto (Chart Symbol)", "Primary Brake Driver", options = ["Auto (Chart Symbol)", "NYSE ($TICK)", "NASDAQ ($TICKQ)", "Either (Strictest)", "Both Must Agree"], group = grpSym, tooltip = "Auto tracks $TICKQ on NQ/MNQ/QQQ charts and $TICK on ES/MES/SPY/SPX charts.")
+string tzStr        = input.string("America/New_York", "Session Timezone", group = grpSym)
+
+string grpTick      = "2. Program Selling / Buying Thresholds"
+float  extLevel     = input.float(1000.0, "Extreme Spike Threshold (±)", minval = 200.0, step = 100.0, group = grpTick)
+float  pinLevel     = input.float(500.0, "Sustained Pin Threshold (±)", minval = 100.0, step = 50.0, group = grpTick)
+int    winMins      = input.int(15, "Rolling Persistence Window (Bars of Breadth TF)", minval = 3, maxval = 60, group = grpTick)
+int    minExtHits   = input.int(3, "Min ±1000 Hits Inside Window", minval = 1, maxval = 30, group = grpTick)
+int    minConsecPin = input.int(5, "OR Consecutive Bars Closing Beyond ±500", minval = 2, maxval = 30, group = grpTick)
+float  avgBiasGate  = input.float(350.0, "Min Window Avg Close to Confirm Pin (±)", minval = 0.0, step = 50.0, group = grpTick)
+
+string grpRvol      = "3. Time-of-Day Relative Volume (5m vs Prior Days)"
+string rvolTf       = input.timeframe("5", "RVOL Timeframe", group = grpRvol)
+int    rvolDays     = input.int(30, "Lookback Trading Days (Per Time Slot)", minval = 5, maxval = 60, group = grpRvol)
+float  rvolWarnPct  = input.float(150.0, "Elevated / Caution RVOL (%)", minval = 100.0, step = 10.0, group = grpRvol)
+float  rvolHotPct   = input.float(200.0, "Program Flow RVOL Threshold (%)", minval = 100.0, step = 10.0, group = grpRvol)
+bool   requireRvol  = input.bool(true, "Require Heavy RVOL to Lock Red/Green Brake", group = grpRvol, tooltip = "ON = Breadth pin + >=200% RVOL triggers full Program Brake; breadth pin alone triggers Caution. OFF = Breadth pin alone triggers full brake.")
+
+string grpVis       = "4. HUD, Shading & Alerts"
+bool   showHud      = input.bool(true, "Show Regime HUD", group = grpVis)
+bool   sleekMode    = input.bool(true, "Sleek Mode (Stacked $TICK / $TICKQ Only)", group = grpVis, tooltip = "Collapses the HUD to just $TICK and $TICKQ stacked vertically while keeping the brake engine, shading, and alerts active.")
+string hudPosStr    = input.string("Bottom Right", "HUD Position", options = ["Top Left", "Top Center", "Top Right", "Middle Left", "Middle Right", "Bottom Left", "Bottom Center", "Bottom Right"], group = grpVis)
+string hudSizeStr   = input.string("Small", "HUD Text Size", options = ["Tiny", "Small", "Normal", "Large"], group = grpVis)
+bool   shadeBg      = input.bool(true, "Subtle Background Tint on Program Brake", group = grpVis)
+color  colSellBg    = input.color(color.new(#ff1744, 90), "Program Selling Tint", group = grpVis)
+color  colBuyBg     = input.color(color.new(#00e676, 92), "Program Buying Tint", group = grpVis)
+bool   alertBrake   = input.bool(true, "Alert When Program Selling / Buying Locks On", group = grpVis)
+bool   alertSpike   = input.bool(false, "Also Alert on Raw ±1000 Spike", group = grpVis)
+
+// ==========================================
+// 2. UDT & REMOTE CONTEXT CALCULATIONS
+// ==========================================
+type VolBucket
+    array<float> vals
+
+f_tickStats(float ext, float pin, int win) =>
+    bool  bearHit  = low <= -ext
+    bool  bullHit  = high >= ext
+    int   bearCnt  = int(math.round(math.sum(bearHit ? 1.0 : 0.0, win)))
+    int   bullCnt  = int(math.round(math.sum(bullHit ? 1.0 : 0.0, win)))
+    float avgC     = ta.sma(close, win)
+    var int cBear  = 0
+    var int cBull  = 0
+    cBear := close <= -pin ? cBear + 1 : 0
+    cBull := close >=  pin ? cBull + 1 : 0
+    [close, high, low, avgC, bearCnt, bullCnt, cBear, cBull]
+
+f_todRvol(int maxDays, string tz) =>
+    var map<int, VolBucket> buckets = map.new<int, VolBucket>()
+    var int   lastPushIdx = -1
+    var float prevBarRvol = na
+
+    int   prevTime = time[1]
+    float prevVol  = volume[1]
+
+    if bar_index > 0 and bar_index != lastPushIdx and not na(prevTime) and not na(prevVol)
+        int       prevSlot = hour(prevTime, tz) * 60 + minute(prevTime, tz)
+        VolBucket prevB    = map.get(buckets, prevSlot)
+        if not na(prevB)
+            array<float> prevArr = prevB.vals
+            if array.size(prevArr) > 0
+                float pAvg = array.avg(prevArr)
+                prevBarRvol := pAvg > 0 ? (prevVol / pAvg) * 100.0 : na
+            else
+                prevBarRvol := na
+            array.push(prevArr, prevVol)
+            if array.size(prevArr) > maxDays
+                array.shift(prevArr)
+        else
+            prevBarRvol := na
+            array<float> newArr = array.new<float>()
+            array.push(newArr, prevVol)
+            map.put(buckets, prevSlot, VolBucket.new(newArr))
+        lastPushIdx := bar_index
+
+    int       currSlot = hour(time, tz) * 60 + minute(time, tz)
+    VolBucket currB    = map.get(buckets, currSlot)
+    float     currAvg  = (not na(currB) and array.size(currB.vals) > 0) ? array.avg(currB.vals) : na
+    float     liveRvol = (not na(currAvg) and currAvg > 0) ? (volume / currAvg) * 100.0 : na
+    int       samples  = not na(currB) ? array.size(currB.vals) : 0
+    [liveRvol, prevBarRvol, samples]
+
+[nyC, nyH, nyL, nyAvg, nyBearCnt, nyBullCnt, nyCBear, nyCBull] = request.security(
+     symNyse, tickTf, f_tickStats(extLevel, pinLevel, winMins),
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+
+[nqC, nqH, nqL, nqAvg, nqBearCnt, nqBullCnt, nqCBear, nqCBull] = request.security(
+     symNasdaq, tickTf, f_tickStats(extLevel, pinLevel, winMins),
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off, ignore_invalid_symbol = true)
+
+[rvolLive, rvolPrev, rvolSamples] = request.security(
+     syminfo.tickerid, rvolTf, f_todRvol(rvolDays, tzStr),
+     gaps = barmerge.gaps_off, lookahead = barmerge.lookahead_off)
+
+// ==========================================
+// 3. REGIME CLASSIFICATION (RTH ONLY)
+// ==========================================
+bool isRth = not na(time(timeframe.period, "0930-1600", tzStr))
+
+string tkrUp   = str.upper(syminfo.ticker)
+bool   isNqSym = str.contains(tkrUp, "NQ") or str.contains(tkrUp, "QQQ") or str.contains(tkrUp, "NDX")
+
+bool nyBearPin = isRth and not na(nyC) and ((nyBearCnt >= minExtHits and nyAvg <= -avgBiasGate) or nyCBear >= minConsecPin)
+bool nyBullPin = isRth and not na(nyC) and ((nyBullCnt >= minExtHits and nyAvg >=  avgBiasGate) or nyCBull >= minConsecPin)
+bool nqBearPin = isRth and not na(nqC) and ((nqBearCnt >= minExtHits and nqAvg <= -avgBiasGate) or nqCBear >= minConsecPin)
+bool nqBullPin = isRth and not na(nqC) and ((nqBullCnt >= minExtHits and nqAvg >=  avgBiasGate) or nqCBull >= minConsecPin)
+
+bool nyBearSpike = isRth and not na(nyL) and nyL <= -extLevel
+bool nyBullSpike = isRth and not na(nyH) and nyH >=  extLevel
+bool nqBearSpike = isRth and not na(nqL) and nqL <= -extLevel
+bool nqBullSpike = isRth and not na(nqH) and nqH >=  extLevel
+
+bool activeBearPin = switch driverMode
+    "NYSE ($TICK)"       => nyBearPin
+    "NASDAQ ($TICKQ)"    => nqBearPin
+    "Either (Strictest)" => nyBearPin or nqBearPin
+    "Both Must Agree"    => nyBearPin and nqBearPin
+    => isNqSym ? nqBearPin : nyBearPin
+
+bool activeBullPin = switch driverMode
+    "NYSE ($TICK)"       => nyBullPin
+    "NASDAQ ($TICKQ)"    => nqBullPin
+    "Either (Strictest)" => nyBullPin or nqBullPin
+    "Both Must Agree"    => nyBullPin and nqBullPin
+    => isNqSym ? nqBullPin : nyBullPin
+
+bool activeSpike = switch driverMode
+    "NYSE ($TICK)"       => nyBearSpike or nyBullSpike
+    "NASDAQ ($TICKQ)"    => nqBearSpike or nqBullSpike
+    "Either (Strictest)" => nyBearSpike or nyBullSpike or nqBearSpike or nqBullSpike
+    "Both Must Agree"    => (nyBearSpike and nqBearSpike) or (nyBullSpike and nqBullSpike)
+    => isNqSym ? (nqBearSpike or nqBullSpike) : (nyBearSpike or nyBullSpike)
+
+// Hold stronger of live developing 5m RVOL or just-closed 5m RVOL across bar boundaries
+float effRvol  = (na(rvolLive) and na(rvolPrev)) ? na : math.max(nz(rvolLive, 0.0), nz(rvolPrev, 0.0))
+bool  rvolHot  = not na(effRvol) and effRvol >= rvolHotPct
+bool  rvolWarn = not na(effRvol) and effRvol >= rvolWarnPct
+
+bool progSell = isRth and activeBearPin and (not requireRvol or rvolHot)
+bool progBuy  = isRth and activeBullPin and (not requireRvol or rvolHot)
+bool caution  = isRth and not progSell and not progBuy and (activeBearPin or activeBullPin or activeSpike or rvolWarn)
+
+bool progSellNew = progSell and not progSell[1]
+bool progBuyNew  = progBuy and not progBuy[1]
+bool spikeNew    = activeSpike and not activeSpike[1]
+
+// ==========================================
+// 4. SUBTLE BACKGROUND SHADING & ALERTS
+// ==========================================
+color bgCol = shadeBg ? (progSell ? colSellBg : progBuy ? colBuyBg : na) : na
+bgcolor(bgCol, title = "Program Flow Brake Shade")
+
+if alertBrake and barstate.isconfirmed
+    if progSellNew
+        alert("[" + syminfo.ticker + "] PROGRAM SELLING ACTIVE — DO NOT FADE | TICK: " + str.tostring(int(math.round(nz(nyC)))) + " | TICKQ: " + str.tostring(int(math.round(nz(nqC)))) + " | RVOL: " + str.tostring(int(math.round(nz(effRvol)))) + "%", alert.freq_once_per_bar_close)
+    if progBuyNew
+        alert("[" + syminfo.ticker + "] PROGRAM BUYING ACTIVE | TICK: " + str.tostring(int(math.round(nz(nyC)))) + " | TICKQ: " + str.tostring(int(math.round(nz(nqC)))) + " | RVOL: " + str.tostring(int(math.round(nz(effRvol)))) + "%", alert.freq_once_per_bar_close)
+
+if alertSpike and barstate.isconfirmed and spikeNew
+    alert("[" + syminfo.ticker + "] ±" + str.tostring(int(math.round(extLevel))) + " TICK EXTREME | TICK: " + str.tostring(int(math.round(nz(nyC)))) + " | TICKQ: " + str.tostring(int(math.round(nz(nqC)))), alert.freq_once_per_bar_close)
+
+// ==========================================
+// 5. COMPACT / SLEEK NXS REGIME HUD
+// ==========================================
+f_fmtSigned(float v) =>
+    na(v) ? "N/A" : (v >= 0 ? "+" : "") + str.tostring(int(math.round(v)))
+
+hudPos = switch hudPosStr
+    "Top Left"      => position.top_left
+    "Top Center"    => position.top_center
+    "Top Right"     => position.top_right
+    "Middle Left"   => position.middle_left
+    "Middle Right"  => position.middle_right
+    "Bottom Left"   => position.bottom_left
+    "Bottom Center" => position.bottom_center
+    => position.bottom_right
+
+hudSz = switch hudSizeStr
+    "Tiny"   => size.tiny
+    "Normal" => size.normal
+    "Large"  => size.large
+    => size.small
+
+int hudCols = sleekMode ? 2 : 3
+int hudRows = sleekMode ? 2 : 5
+var table hud = showHud ? table.new(hudPos, hudCols, hudRows, bgcolor = color.new(#131722, 20), border_width = 1, border_color = color.new(color.gray, 60)) : na
+
+if barstate.isfirst and showHud and not sleekMode
+    table.merge_cells(hud, 0, 0, 2, 0)
+
+if barstate.islast and showHud
+    color nyCol = not isRth or na(nyC) ? color.gray : nyBearPin ? #ff5252 : nyBullPin ? #69f0ae : math.abs(nyC) >= pinLevel ? #ffca28 : color.white
+    color nqCol = not isRth or na(nqC) ? color.gray : nqBearPin ? #ff5252 : nqBullPin ? #69f0ae : math.abs(nqC) >= pinLevel ? #ffca28 : color.white
+
+    if sleekMode
+        color sleekBg = progSell ? color.new(#d50000, 70)
+             : progBuy ? color.new(#00c853, 75)
+             : color.new(#131722, 25)
+
+        table.cell(hud, 0, 0, "TICK",  text_color = color.silver, bgcolor = sleekBg, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 0, isRth ? f_fmtSigned(nyC) : "---", text_color = nyCol, bgcolor = sleekBg, text_size = hudSz, text_halign = text.align_right)
+
+        table.cell(hud, 0, 1, "TICKQ", text_color = color.silver, bgcolor = sleekBg, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 1, isRth ? f_fmtSigned(nqC) : "---", text_color = nqCol, bgcolor = sleekBg, text_size = hudSz, text_halign = text.align_right)
+    else
+        string statusTxt = not isRth ? "GLOBEX // STANDBY"
+             : progSell ? "PROGRAM SELL // NO FADE"
+             : progBuy  ? "PROGRAM BUY // TREND"
+             : caution  ? "ELEVATED // WATCH TAPE"
+             : "NORMAL // NXS CLEAR"
+
+        color statusBg = not isRth ? color.new(#37474f, 20)
+             : progSell ? color.new(#d50000, 10)
+             : progBuy  ? color.new(#00c853, 15)
+             : caution  ? color.new(#ffab00, 20)
+             : color.new(#1e293b, 15)
+
+        color statusFg = caution ? color.black : color.white
+        color rvolCol  = na(effRvol) ? color.gray : rvolHot ? #ffeb3b : rvolWarn ? #ffb74d : color.white
+
+        string rvolTxt = na(effRvol) ? "WARMING" : str.tostring(int(math.round(effRvol))) + "%"
+        string rvolSub = "5m (" + str.tostring(rvolSamples) + "d)"
+
+        table.cell(hud, 0, 0, statusTxt, text_color = statusFg, bgcolor = statusBg, text_size = hudSz, text_halign = text.align_center)
+
+        table.cell(hud, 0, 1, "FEED", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 1, "LIVE", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_right)
+        table.cell(hud, 2, 1, str.tostring(winMins) + "m AVG / HITS", text_color = color.silver, bgcolor = color.new(#1e222d, 10), text_size = hudSz, text_halign = text.align_right)
+
+        table.cell(hud, 0, 2, "$TICK", text_color = color.silver, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 2, isRth ? f_fmtSigned(nyC) : "---", text_color = nyCol, text_size = hudSz, text_halign = text.align_right)
+        table.cell(hud, 2, 2, isRth ? (f_fmtSigned(nyAvg) + " | -" + str.tostring(nyBearCnt) + "/+" + str.tostring(nyBullCnt)) : "---", text_color = nyCol, text_size = hudSz, text_halign = text.align_right)
+
+        table.cell(hud, 0, 3, "$TICKQ", text_color = color.silver, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 3, isRth ? f_fmtSigned(nqC) : "---", text_color = nqCol, text_size = hudSz, text_halign = text.align_right)
+        table.cell(hud, 2, 3, isRth ? (f_fmtSigned(nqAvg) + " | -" + str.tostring(nqBearCnt) + "/+" + str.tostring(nqBullCnt)) : "---", text_color = nqCol, text_size = hudSz, text_halign = text.align_right)
+
+        table.cell(hud, 0, 4, "RVOL", text_color = color.silver, text_size = hudSz, text_halign = text.align_left)
+        table.cell(hud, 1, 4, rvolTxt, text_color = rvolCol, text_size = hudSz, text_halign = text.align_right)
+        table.cell(hud, 2, 4, rvolSub, text_color = color.silver, text_size = hudSz, text_halign = text.align_right)
